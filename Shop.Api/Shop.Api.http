@@ -1,0 +1,18 @@
+@Shop.Api_HostAddress = http://localhost:5020
+
+### Каталог (без токена)
+GET {{Shop.Api_HostAddress}}/api/products?sortBy=price&desc=true&page=1
+Accept: application/json
+
+### Вхід
+POST {{Shop.Api_HostAddress}}/api/auth/login
+Content-Type: application/json
+
+{
+  "email": "customer@example.com",
+  "password": "Customer123!"
+}
+
+### Поточний користувач (підставте токен)
+GET {{Shop.Api_HostAddress}}/api/me
+Authorization: Bearer <токен>
