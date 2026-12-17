@@ -1,7 +1,7 @@
-
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Shop.Api.Auth;
 using Shop.Api.Dtos;
 using Shop.Api.Errors;
 using Shop.Api.Extensions;
@@ -11,7 +11,7 @@ namespace Shop.Api.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
-[Authorize(Policy = "StaffOnly")]
+[Authorize(Policy = Policies.StaffOnly)]
 public class CustomersController : ControllerBase
 {
     private readonly AppDbContext _context;
@@ -21,15 +21,16 @@ public class CustomersController : ControllerBase
         _context = context;
     }
 
-    // GET: api/Customers?page=1&pageSize=10
+    // GET: api/customers?page=1&pageSize=10
     [HttpGet]
     [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     public async Task<ActionResult<PagedResult<CustomerListDto>>> GetAll(
-        [FromQuery] PageQuery paging)
+        [FromQuery] PageQuery paging, CancellationToken ct)
     {
-        var query = _context.Customers
+        return await _context.Customers
             .OrderBy(c => c.FullName)
             .ThenBy(c => c.Id)
             .Select(c => new CustomerListDto(
@@ -38,63 +39,28 @@ public class CustomersController : ControllerBase
                 c.Phone,
                 c.DeliveryAddress,
                 c.User != null ? c.User.Email : null,
-                c.Orders.Count));
-
-        var totalCount = await query.CountAsync();
-
-        var items = await query.ToPageAsync(
-            paging.Page, paging.PageSize);
-
-        return Ok(new PagedResult<CustomerListDto>(
-            items,
-            paging.Page,
-            paging.PageSize,
-            totalCount));
+                c.Orders.Count))
+            .ToPagedResultAsync(paging, ct);
     }
 
-    // GET: api/Customers/1/orders
+    // GET: api/customers/1/orders
     [HttpGet("{id:int}/orders")]
     [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
-    public async Task<ActionResult<PagedResult<OrderListDto>>> GetCustomerOrders(
-        int id,
-        [FromQuery] PageQuery paging)
+    public async Task<ActionResult<PagedResult<OrderListItemDto>>> GetCustomerOrders(
+        int id, [FromQuery] PageQuery paging, CancellationToken ct)
     {
-        var customerExists = await _context.Customers
-            .AnyAsync(c => c.Id == id);
-
-        if (!customerExists)
+        if (!await _context.Customers.AnyAsync(c => c.Id == id, ct))
             throw new NotFoundException("Клієнта", id);
 
-        var query = _context.Orders
+        return await _context.Orders
             .Where(o => o.CustomerId == id)
             .OrderByDescending(o => o.CreatedAt)
-            .Select(o => new OrderListDto(
-                o.Id,
-                o.CustomerId,
-                o.Customer.FullName,
-                o.CreatedAt,
-                o.Status));
-
-        var totalCount = await query.CountAsync();
-
-        var items = await query.ToPageAsync(
-            paging.Page, paging.PageSize);
-
-        return Ok(new PagedResult<OrderListDto>(
-            items,
-            paging.Page,
-            paging.PageSize,
-            totalCount));
+            .ThenByDescending(o => o.Id)
+            .Select(OrderProjections.ListItem)
+            .ToPagedResultAsync(paging, ct);
     }
 }
-
-public record CustomerListDto(
-    int Id,
-    string FullName,
-    string Phone,
-    string DeliveryAddress,
-    string? Email,
-    int OrdersCount);

@@ -1,6 +1,7 @@
-
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Shop.Api.Auth;
 using Shop.Api.Dtos;
 using Shop.Api.Errors;
 using Shop.DAL.Data;
@@ -10,6 +11,7 @@ namespace Shop.Api.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
+[Authorize(Policy = Policies.AdminOnly)]   // змінювати каталог може лише Admin
 public class CategoriesController : ControllerBase
 {
     private readonly AppDbContext _context;
@@ -21,43 +23,43 @@ public class CategoriesController : ControllerBase
 
     // GET: api/categories
     [HttpGet]
-    public async Task<ActionResult<IEnumerable<CategoryDto>>> GetAll()
+    [AllowAnonymous]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<ActionResult<List<CategoryDto>>> GetAll(CancellationToken ct)
     {
-        var categories = await _context.Categories
-            .Select(c => c.ToDto())
-            .ToListAsync();
-
-        return Ok(categories);
+        return await _context.Categories
+            .OrderBy(c => c.Name).ThenBy(c => c.Id)
+            .Select(c => new CategoryDto(c.Id, c.Name, c.Description))
+            .ToListAsync(ct);
     }
 
     // GET: api/categories/5
     [HttpGet("{id:int}")]
-    public async Task<ActionResult<CategoryDto>> GetById(int id)
+    [AllowAnonymous]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<ActionResult<CategoryDto>> GetById(int id, CancellationToken ct)
     {
         var category = await _context.Categories
-            .FirstOrDefaultAsync(c => c.Id == id);
+            .Where(c => c.Id == id)
+            .Select(c => new CategoryDto(c.Id, c.Name, c.Description))
+            .FirstOrDefaultAsync(ct);
 
-        if (category == null)
-            throw new NotFoundException("Категорію", id);
-
-        return Ok(category.ToDto());
+        return category ?? throw new NotFoundException("Категорію", id);
     }
 
     // POST: api/categories
     [HttpPost]
+    [ProducesResponseType(StatusCodes.Status201Created)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
     public async Task<ActionResult<CategoryDto>> Create(
-        SaveCategoryDto dto)
+        SaveCategoryDto dto, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(dto.Name))
-            throw new BusinessRuleException(
-                "Назва категорії не може бути порожньою.");
-
-        if (await _context.Categories.AnyAsync(
-            c => c.Name == dto.Name))
-        {
-            throw new ConflictException(
-                "Категорія з такою назвою вже існує.");
-        }
+        if (await _context.Categories.AnyAsync(c => c.Name == dto.Name, ct))
+            throw new ConflictException("Категорія з такою назвою вже існує.");
 
         var category = new Category
         {
@@ -66,63 +68,62 @@ public class CategoriesController : ControllerBase
         };
 
         _context.Categories.Add(category);
-        await _context.SaveChangesAsync();
+        await _context.SaveChangesAsync(ct);
 
         return CreatedAtAction(
             nameof(GetById),
             new { id = category.Id },
-            category.ToDto());
+            new CategoryDto(category.Id, category.Name, category.Description));
     }
 
     // PUT: api/categories/5
     [HttpPut("{id:int}")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
     public async Task<IActionResult> Update(
-        int id, SaveCategoryDto dto)
+        int id, SaveCategoryDto dto, CancellationToken ct)
     {
-        var category = await _context.Categories
-            .FindAsync(id);
-
-        if (category == null)
-            throw new NotFoundException("Категорію", id);
-
-        if (string.IsNullOrWhiteSpace(dto.Name))
-            throw new BusinessRuleException(
-                "Назва категорії не може бути порожньою.");
+        var category = await _context.Categories.FindAsync([id], ct)
+            ?? throw new NotFoundException("Категорію", id);
 
         if (await _context.Categories.AnyAsync(
-            c => c.Name == dto.Name && c.Id != id))
+            c => c.Name == dto.Name && c.Id != id, ct))
         {
-            throw new ConflictException(
-                "Категорія з такою назвою вже існує.");
+            throw new ConflictException("Категорія з такою назвою вже існує.");
         }
 
         category.Name = dto.Name;
         category.Description = dto.Description;
 
-        await _context.SaveChangesAsync();
+        await _context.SaveChangesAsync(ct);
 
         return NoContent();
     }
 
     // DELETE: api/categories/5
     [HttpDelete("{id:int}")]
-    public async Task<IActionResult> Delete(int id)
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<IActionResult> Delete(int id, CancellationToken ct)
     {
-        var category = await _context.Categories
-            .FindAsync(id);
+        var category = await _context.Categories.FindAsync([id], ct)
+            ?? throw new NotFoundException("Категорію", id);
 
-        if (category == null)
-            throw new NotFoundException("Категорію", id);
-
-        if (await _context.Products.AnyAsync(
-            p => p.CategoryId == id))
+        if (await _context.Products.AnyAsync(p => p.CategoryId == id, ct))
         {
             throw new ConflictException(
                 "Неможливо видалити категорію, оскільки вона містить товари.");
         }
 
         _context.Categories.Remove(category);
-        await _context.SaveChangesAsync();
+        await _context.SaveChangesAsync(ct);
 
         return NoContent();
     }

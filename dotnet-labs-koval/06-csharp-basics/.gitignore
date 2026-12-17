@@ -1,0 +1,16 @@
+## Збірка
+bin/
+obj/
+[Dd]ebug/
+[Rr]elease/
+
+## IDE
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+
+## Інше
+*.log
+*.swp

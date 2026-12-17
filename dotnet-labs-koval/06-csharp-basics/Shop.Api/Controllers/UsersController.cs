@@ -1,19 +1,18 @@
-
-using System.ComponentModel.DataAnnotations;
-using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Shop.Api.Auth;
 using Shop.Api.Dtos;
 using Shop.Api.Errors;
 using Shop.Api.Extensions;
 using Shop.DAL.Data;
+using Shop.DAL.Entities;
 
 namespace Shop.Api.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
-[Authorize(Policy = "AdminOnly")]
+[Authorize(Policy = Policies.AdminOnly)]
 public class UsersController : ControllerBase
 {
     private readonly AppDbContext _context;
@@ -23,69 +22,52 @@ public class UsersController : ControllerBase
         _context = context;
     }
 
+    // GET: api/users?page=1&pageSize=10
     [HttpGet]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
     public async Task<ActionResult<PagedResult<UserListItemDto>>> GetAll(
-        [FromQuery] PageQuery paging)
+        [FromQuery] PageQuery paging, CancellationToken ct)
     {
-        var query = _context.Users
+        return await _context.Users
             .OrderBy(u => u.Id)
             .Select(u => new UserListItemDto(
                 u.Id,
                 u.Email,
                 u.Role.Name,
                 u.IsActive,
-                u.CreatedAt));
-
-        var totalCount = await query.CountAsync();
-        var items = await query.ToPageAsync(
-            paging.Page, paging.PageSize);
-
-        return Ok(new PagedResult<UserListItemDto>(
-            items,
-            paging.Page,
-            paging.PageSize,
-            totalCount));
+                u.CreatedAt))
+            .ToPagedResultAsync(paging, ct);
     }
 
+    // PUT: api/users/5/role
     [HttpPut("{id:int}/role")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
     public async Task<IActionResult> ChangeRole(
-        int id,
-        [FromBody] ChangeUserRoleDto dto)
+        int id, ChangeUserRoleDto dto, CancellationToken ct)
     {
-        var user = await _context.Users.FindAsync(id);
+        var user = await _context.Users.FindAsync([id], ct)
+            ?? throw new NotFoundException("Користувача", id);
 
-        if (user == null)
-            throw new NotFoundException("Користувача", id);
-
-        var currentUserId = int.Parse(
-            User.FindFirstValue(ClaimTypes.NameIdentifier)!);
-
-        if (id == currentUserId && dto.Role != "Admin")
-            throw new ConflictException(
-                "Не можна зняти роль Admin із себе.");
+        // Інакше в системі може не лишитися жодного адміністратора
+        if (id == User.GetUserId() && dto.Role != RoleNames.Admin)
+            throw new ConflictException("Не можна зняти роль Admin із себе.");
 
         var role = await _context.Roles
-            .FirstOrDefaultAsync(r => r.Name == dto.Role);
-
-        if (role == null)
-            throw new NotFoundException("Роль", dto.Role);
+            .FirstOrDefaultAsync(r => r.Name == dto.Role, ct)
+            ?? throw new NotFoundException("Роль", dto.Role);
 
         user.RoleId = role.Id;
+        await _context.SaveChangesAsync(ct);
 
-        await _context.SaveChangesAsync();
-
+        // Нова роль діятиме з наступним входом користувача
         return NoContent();
     }
 }
-
-public record UserListItemDto(
-    int Id,
-    string Email,
-    string Role,
-    bool IsActive,
-    DateTime CreatedAt);
-
-public record ChangeUserRoleDto(
-    [Required]
-    [RegularExpression("^(Admin|Staff|Customer)$")]
-    string Role);

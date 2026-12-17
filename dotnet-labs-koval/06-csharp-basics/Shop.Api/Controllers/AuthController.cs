@@ -1,57 +1,54 @@
-
-using System.IdentityModel.Tokens.Jwt;
-using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
-using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.IdentityModel.Tokens;
+using Microsoft.Extensions.Options;
+using Shop.Api.Auth;
 using Shop.Api.Dtos;
 using Shop.Api.Errors;
 using Shop.DAL.Data;
 using Shop.DAL.Entities;
-using Shop.Api.Auth;
+
 namespace Shop.Api.Controllers;
 
 [ApiController]
-[Route("api/[controller]")]
+[Route("api/auth")]
 public class AuthController : ControllerBase
 {
     private readonly AppDbContext _context;
-    private readonly IConfiguration _configuration;
-    private readonly PasswordHasher<User> _hasher = new();
+    private readonly IPasswordHasher<User> _hasher;
     private readonly TokenService _tokenService;
+    private readonly JwtOptions _jwt;
 
     public AuthController(
-    AppDbContext context,
-    IConfiguration configuration,
-    TokenService tokenService)
-{
-    _context = context;
-    _configuration = configuration;
-    _tokenService = tokenService;
-}
+        AppDbContext context,
+        IPasswordHasher<User> hasher,
+        TokenService tokenService,
+        IOptions<JwtOptions> jwtOptions)
+    {
+        _context = context;
+        _hasher = hasher;
+        _tokenService = tokenService;
+        _jwt = jwtOptions.Value;
+    }
 
+    // POST: api/auth/register
     [HttpPost("register")]
-    public async Task<ActionResult<TokenResponseDto>> Register(
-        RegisterDto dto)
+    [ProducesResponseType(StatusCodes.Status201Created)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<ActionResult<MeDto>> Register(
+        RegisterDto dto, CancellationToken ct)
     {
         var email = dto.Email.Trim().ToLowerInvariant();
 
-        if (await _context.Users.AnyAsync(u => u.Email == email))
+        if (await _context.Users.AnyAsync(u => u.Email == email, ct))
             throw new ConflictException("Користувач з такою поштою вже існує.");
 
+        // Роль не приймається із запиту: інакше будь-хто зареєструється адміністратором
         var role = await _context.Roles
-            .FirstOrDefaultAsync(r => r.Name == "Customer");
-
-        if (role == null)
-        {
-            role = new Role { Name = "Customer" };
-            _context.Roles.Add(role);
-            await _context.SaveChangesAsync();
-        }
+            .FirstAsync(r => r.Name == RoleNames.Customer, ct);
 
         var user = new User
         {
@@ -60,138 +57,124 @@ public class AuthController : ControllerBase
             IsActive = true,
             CreatedAt = DateTime.UtcNow
         };
-
         user.PasswordHash = _hasher.HashPassword(user, dto.Password);
 
-        _context.Users.Add(user);
-
-        _context.Customers.Add(new Customer
+        var customer = new Customer
         {
-            User = user,
-            FullName = dto.FullName,
+            User = user,   // користувач додається разом із профілем одним SaveChangesAsync
+            FullName = dto.FullName.Trim(),
             Phone = dto.Phone,
-            DeliveryAddress = dto.DeliveryAddress
-        });
+            DeliveryAddress = dto.DeliveryAddress.Trim()
+        };
 
-        await _context.SaveChangesAsync();
+        _context.Customers.Add(customer);
+        await _context.SaveChangesAsync(ct);
 
-        return Ok(await CreateTokens(user, role.Name));
+        return Created("/api/me", new MeDto(
+            user.Id, user.Email, role.Name, customer.Id, customer.FullName));
     }
 
+    // POST: api/auth/login
     [HttpPost("login")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     public async Task<ActionResult<TokenResponseDto>> Login(
-        LoginDto dto)
+        LoginDto dto, CancellationToken ct)
     {
         var email = dto.Email.Trim().ToLowerInvariant();
 
         var user = await _context.Users
             .Include(u => u.Role)
-            .FirstOrDefaultAsync(u => u.Email == email);
+            .FirstOrDefaultAsync(u => u.Email == email, ct);
 
+        // Одне повідомлення на всі причини: не підказуємо, які email зареєстровано
         if (user == null || !user.IsActive ||
-            _hasher.VerifyHashedPassword(
-                user, user.PasswordHash, dto.Password)
+            _hasher.VerifyHashedPassword(user, user.PasswordHash, dto.Password)
                 == PasswordVerificationResult.Failed)
         {
-           return Unauthorized(new ProblemDetails
-{
-    Status = StatusCodes.Status401Unauthorized,
-    Title = "Не вдалося увійти",
-    Detail = "Неправильна електронна пошта або пароль."
-});
+            return Problem(
+                statusCode: StatusCodes.Status401Unauthorized,
+                title: "Не вдалося увійти",
+                detail: "Неправильна електронна пошта або пароль.");
         }
 
-        return Ok(await CreateTokens(user, user.Role.Name));
+        return Ok(await CreateTokens(user, user.Role.Name, ct));
     }
 
+    // POST: api/auth/refresh
     [HttpPost("refresh")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     public async Task<ActionResult<TokenResponseDto>> Refresh(
-        RefreshDto dto)
+        RefreshDto dto, CancellationToken ct)
     {
         var hash = HashToken(dto.RefreshToken);
 
         var stored = await _context.RefreshTokens
             .Include(t => t.User)
                 .ThenInclude(u => u.Role)
-            .FirstOrDefaultAsync(t => t.TokenHash == hash);
+            .FirstOrDefaultAsync(t => t.TokenHash == hash, ct);
 
         if (stored == null ||
             stored.RevokedAt != null ||
             stored.ExpiresAt <= DateTime.UtcNow ||
             !stored.User.IsActive)
         {
-            throw new BusinessRuleException(
-                "Refresh-токен недійсний або прострочений.");
+            return Problem(
+                statusCode: StatusCodes.Status401Unauthorized,
+                title: "Не вдалося оновити токен",
+                detail: "Refresh-токен недійсний або прострочений.");
         }
 
         stored.RevokedAt = DateTime.UtcNow;
-        await _context.SaveChangesAsync();
+        await _context.SaveChangesAsync(ct);
 
-        return Ok(await CreateTokens(stored.User, stored.User.Role.Name));
+        return Ok(await CreateTokens(stored.User, stored.User.Role.Name, ct));
     }
 
+    // POST: api/auth/logout
     [HttpPost("logout")]
-    public async Task<IActionResult> Logout(RefreshDto dto)
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    public async Task<IActionResult> Logout(RefreshDto dto, CancellationToken ct)
     {
         var hash = HashToken(dto.RefreshToken);
 
         var stored = await _context.RefreshTokens
-            .FirstOrDefaultAsync(t => t.TokenHash == hash);
+            .FirstOrDefaultAsync(t => t.TokenHash == hash, ct);
 
         if (stored != null && stored.RevokedAt == null)
         {
             stored.RevokedAt = DateTime.UtcNow;
-            await _context.SaveChangesAsync();
+            await _context.SaveChangesAsync(ct);
         }
 
         return NoContent();
     }
 
-    [Authorize]
-    [HttpGet("/api/me")]
-    public async Task<ActionResult<UserProfileDto>> Me()
+    private async Task<TokenResponseDto> CreateTokens(
+        User user, string role, CancellationToken ct)
     {
-        var userId = int.Parse(
-            User.FindFirstValue(ClaimTypes.NameIdentifier)!);
+        var (accessToken, expires) = _tokenService.CreateToken(user, role);
 
-        var user = await _context.Users
-            .Include(u => u.Role)
-            .FirstOrDefaultAsync(u => u.Id == userId);
+        var refreshToken = Convert.ToBase64String(
+            RandomNumberGenerator.GetBytes(64));
 
-        if (user == null)
-            throw new NotFoundException("Користувача", userId);
+        _context.RefreshTokens.Add(new RefreshToken
+        {
+            UserId = user.Id,
+            TokenHash = HashToken(refreshToken),
+            CreatedAt = DateTime.UtcNow,
+            ExpiresAt = DateTime.UtcNow.AddDays(_jwt.RefreshTokenDays)
+        });
 
-        return Ok(new UserProfileDto(
-            user.Id, user.Email, user.Role.Name, user.IsActive));
+        await _context.SaveChangesAsync(ct);
+
+        return new TokenResponseDto(accessToken, refreshToken, expires);
     }
 
-    private async Task<TokenResponseDto> CreateTokens(
-    User user, string role)
-{
-    var (accessToken, expires) =
-        _tokenService.CreateToken(user, role);
-
-    var section = _configuration.GetSection("Jwt");
-
-    var refreshToken = Convert.ToBase64String(
-        RandomNumberGenerator.GetBytes(64));
-
-    var refreshDays = double.Parse(
-        section["RefreshTokenDays"]!);
-
-    _context.RefreshTokens.Add(new RefreshToken
-    {
-        UserId = user.Id,
-        TokenHash = HashToken(refreshToken),
-        CreatedAt = DateTime.UtcNow,
-        ExpiresAt = DateTime.UtcNow.AddDays(refreshDays)
-    });
-
-    await _context.SaveChangesAsync();
-
-    return new TokenResponseDto(
-        accessToken, refreshToken, expires);
-}
     private static string HashToken(string token)
     {
         var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(token));

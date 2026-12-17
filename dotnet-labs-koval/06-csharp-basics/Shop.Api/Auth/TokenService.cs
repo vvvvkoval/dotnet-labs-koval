@@ -1,7 +1,7 @@
-using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Text;
 using Microsoft.Extensions.Options;
+using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
 using Shop.DAL.Entities;
 
@@ -10,40 +10,32 @@ namespace Shop.Api.Auth;
 public class TokenService
 {
     private readonly JwtOptions _options;
+    private readonly JsonWebTokenHandler _handler = new();
 
     public TokenService(IOptions<JwtOptions> options)
     {
         _options = options.Value;
     }
 
-    public (string AccessToken, DateTime ExpiresAt) CreateToken(
-        User user, string role)
+    public (string AccessToken, DateTime ExpiresAt) CreateToken(User user, string role)
     {
-        var expires = DateTime.UtcNow.AddMinutes(
-            _options.AccessTokenMinutes);
+        var expires = DateTime.UtcNow.AddMinutes(_options.AccessTokenMinutes);
+        var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(_options.Secret));
 
-        var key = new SymmetricSecurityKey(
-            Encoding.UTF8.GetBytes(_options.Secret));
-
-        var credentials = new SigningCredentials(
-            key, SecurityAlgorithms.HmacSha256);
-
-        var claims = new[]
+        var descriptor = new SecurityTokenDescriptor
         {
-            new Claim(ClaimTypes.NameIdentifier, user.Id.ToString()),
-            new Claim(ClaimTypes.Email, user.Email),
-            new Claim(ClaimTypes.Role, role)
+            Issuer = _options.Issuer,
+            Audience = _options.Audience,
+            Expires = expires,
+            Subject = new ClaimsIdentity(
+            [
+                new Claim(AppClaims.UserId, user.Id.ToString()),
+                new Claim(AppClaims.Email, user.Email),
+                new Claim(AppClaims.Role, role),
+            ]),
+            SigningCredentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256),
         };
 
-        var jwt = new JwtSecurityToken(
-            issuer: _options.Issuer,
-            audience: _options.Audience,
-            claims: claims,
-            expires: expires,
-            signingCredentials: credentials);
-
-        var token = new JwtSecurityTokenHandler().WriteToken(jwt);
-
-        return (token, expires);
+        return (_handler.CreateToken(descriptor), expires);
     }
 }

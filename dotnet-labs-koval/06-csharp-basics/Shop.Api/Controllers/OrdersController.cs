@@ -1,8 +1,7 @@
-
-using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Shop.Api.Auth;
 using Shop.Api.Dtos;
 using Shop.Api.Errors;
 using Shop.Api.Extensions;
@@ -23,52 +22,41 @@ public class OrdersController : ControllerBase
         _context = context;
     }
 
-    private bool IsManager =>
-        User.IsInRole("Admin") || User.IsInRole("Staff");
+    private bool IsManager => User.IsStaff();
 
-    private int CurrentUserId =>
-        int.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
+    private int CurrentUserId => User.GetUserId();
 
-    // GET: api/orders
+    // GET: api/orders?status=New&customerId=1&desc=true&page=1
     [HttpGet]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    public async Task<ActionResult<PagedResult<OrderListDto>>> GetAll(
-        [FromQuery] PageQuery paging,
-        [FromQuery] int? customerId,
-        [FromQuery] OrderStatus? status)
+    public async Task<ActionResult<PagedResult<OrderListItemDto>>> GetAll(
+        [FromQuery] OrderQuery query, CancellationToken ct)
     {
-        var query = _context.Orders
-            .AsQueryable();
+        IQueryable<Order> orders = _context.Orders;
 
         if (!IsManager)
         {
-            query = query.Where(o =>
-                o.Customer.UserId == CurrentUserId);
+            // Customer бачить лише свої замовлення; фільтр customerId для нього не діє
+            var userId = CurrentUserId;
+            orders = orders.Where(o => o.Customer.UserId == userId);
+        }
+        else if (query.CustomerId.HasValue)
+        {
+            orders = orders.Where(o => o.CustomerId == query.CustomerId.Value);
         }
 
-        if (customerId.HasValue)
-            query = query.Where(o => o.CustomerId == customerId.Value);
+        if (query.Status.HasValue)
+            orders = orders.Where(o => o.Status == query.Status.Value);
 
-        if (status.HasValue)
-            query = query.Where(o => o.Status == status.Value);
+        orders = query.Desc
+            ? orders.OrderByDescending(o => o.CreatedAt).ThenByDescending(o => o.Id)
+            : orders.OrderBy(o => o.CreatedAt).ThenBy(o => o.Id);
 
-        var totalCount = await query.CountAsync();
-
-        var orders = await query
-            .OrderByDescending(o => o.CreatedAt)
-            .ThenByDescending(o => o.Id)
-            .Select(o => new OrderListDto(
-                o.Id,
-                o.CustomerId,
-                o.Customer.FullName,
-                o.CreatedAt,
-                o.Status))
-            .ToPageAsync(paging.Page, paging.PageSize);
-
-        return Ok(new PagedResult<OrderListDto>(
-            orders, paging.Page, paging.PageSize, totalCount));
+        return await orders
+            .Select(OrderProjections.ListItem)
+            .ToPagedResultAsync(query, ct);
     }
 
     // GET: api/me/orders
@@ -76,38 +64,29 @@ public class OrdersController : ControllerBase
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    public async Task<ActionResult<PagedResult<OrderListDto>>> GetMine(
-        [FromQuery] PageQuery paging)
+    public async Task<ActionResult<PagedResult<OrderListItemDto>>> GetMine(
+        [FromQuery] PageQuery paging, CancellationToken ct)
     {
-        var customerId = await _context.Customers
-            .Where(c => c.UserId == CurrentUserId)
-            .Select(c => (int?)c.Id)
-            .FirstOrDefaultAsync();
+        var userId = CurrentUserId;
 
+        var customerId = await _context.Customers
+            .Where(c => c.UserId == userId)
+            .Select(c => (int?)c.Id)
+            .FirstOrDefaultAsync(ct);
+
+        // У Staff і Admin профілю клієнта немає
         if (customerId == null)
         {
-            return Ok(new PagedResult<OrderListDto>(
-                [], paging.Page, paging.PageSize, 0));
+            return new PagedResult<OrderListItemDto>(
+                [], paging.Page, paging.PageSize, 0);
         }
 
-        var query = _context.Orders
+        return await _context.Orders
             .Where(o => o.CustomerId == customerId.Value)
             .OrderByDescending(o => o.CreatedAt)
             .ThenByDescending(o => o.Id)
-            .Select(o => new OrderListDto(
-                o.Id,
-                o.CustomerId,
-                o.Customer.FullName,
-                o.CreatedAt,
-                o.Status));
-
-        var totalCount = await query.CountAsync();
-
-        var items = await query.ToPageAsync(
-            paging.Page, paging.PageSize);
-
-        return Ok(new PagedResult<OrderListDto>(
-            items, paging.Page, paging.PageSize, totalCount));
+            .Select(OrderProjections.ListItem)
+            .ToPagedResultAsync(paging, ct);
     }
 
     // GET: api/orders/5
@@ -116,30 +95,31 @@ public class OrdersController : ControllerBase
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
-    public async Task<ActionResult<OrderDetailsDto>> GetById(int id)
+    public async Task<ActionResult<OrderDetailsDto>> GetById(
+        int id, CancellationToken ct)
     {
-        var order = await LoadOrderDetails(id);
+        var order = await LoadOrderDetails(id, ct);
         await EnsureOwner(order);
 
         return Ok(BuildOrderDetails(order));
     }
 
     // POST: api/orders
+    // Позиції додаються окремо: POST api/orders/5/items
     [HttpPost]
     [ProducesResponseType(StatusCodes.Status201Created)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
-    [ProducesResponseType(StatusCodes.Status422UnprocessableEntity)]
     public async Task<ActionResult<OrderDetailsDto>> Create(
-        [FromBody] CreateOrderDto dto)
+        [FromBody] CreateOrderDto dto, CancellationToken ct)
     {
         int customerId;
 
         if (IsManager)
         {
-            if (dto.CustomerId == null || dto.CustomerId <= 0)
+            if (dto.CustomerId == null)
             {
                 ModelState.AddModelError(
                     nameof(dto.CustomerId),
@@ -152,10 +132,13 @@ public class OrdersController : ControllerBase
         }
         else
         {
+            // Для Customer профіль береться з токена, поле з тіла ігнорується
+            var userId = CurrentUserId;
+
             var ownCustomerId = await _context.Customers
-                .Where(c => c.UserId == CurrentUserId)
+                .Where(c => c.UserId == userId)
                 .Select(c => (int?)c.Id)
-                .FirstOrDefaultAsync();
+                .FirstOrDefaultAsync(ct);
 
             if (ownCustomerId == null)
                 throw new ForbiddenException(
@@ -164,23 +147,8 @@ public class OrdersController : ControllerBase
             customerId = ownCustomerId.Value;
         }
 
-        var customerExists = await _context.Customers
-            .AnyAsync(c => c.Id == customerId);
-
-        if (!customerExists)
+        if (!await _context.Customers.AnyAsync(c => c.Id == customerId, ct))
             throw new NotFoundException("Клієнта", customerId);
-
-        if (dto.Items == null || dto.Items.Count == 0)
-            throw new BusinessRuleException(
-                "Замовлення повинно містити хоча б один товар.");
-
-        if (dto.Items.Any(i => i.Quantity <= 0))
-            throw new BusinessRuleException(
-                "Кількість товару повинна бути більшою за нуль.");
-
-        if (dto.Items.GroupBy(i => i.ProductId).Any(g => g.Count() > 1))
-            throw new BusinessRuleException(
-                "Один товар не можна додавати двічі. Змініть його кількість.");
 
         var order = new Order
         {
@@ -189,62 +157,36 @@ public class OrdersController : ControllerBase
             Status = OrderStatus.New
         };
 
-        foreach (var item in dto.Items)
-        {
-            var product = await _context.Products
-                .FirstOrDefaultAsync(p => p.Id == item.ProductId);
-
-            if (product == null)
-                throw new NotFoundException("Товар", item.ProductId);
-
-            if (!product.IsActive)
-                throw new BusinessRuleException(
-                    $"Товар {product.Name} неактивний.");
-
-            if (product.Stock < item.Quantity)
-                throw new BusinessRuleException(
-                    $"Недостатньо товару {product.Name} на складі.");
-
-            order.Items.Add(new OrderItem
-            {
-                ProductId = product.Id,
-                Quantity = item.Quantity,
-                UnitPrice = product.Price
-            });
-        }
-
         _context.Orders.Add(order);
-        await _context.SaveChangesAsync();
+        await _context.SaveChangesAsync(ct);
 
-        var createdOrder = await LoadOrderDetails(order.Id);
+        var created = await LoadOrderDetails(order.Id, ct);
 
         return CreatedAtAction(
             nameof(GetById),
             new { id = order.Id },
-            BuildOrderDetails(createdOrder));
+            BuildOrderDetails(created));
     }
 
     // POST: api/orders/5/items
     [HttpPost("{orderId:int}/items")]
-    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status201Created)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     [ProducesResponseType(StatusCodes.Status409Conflict)]
     [ProducesResponseType(StatusCodes.Status422UnprocessableEntity)]
-    public async Task<IActionResult> AddItem(
+    public async Task<ActionResult<OrderItemDto>> AddItem(
         int orderId,
-        [FromBody] CreateOrderItemDto dto)
+        [FromBody] AddOrderItemDto dto,
+        CancellationToken ct)
     {
-        var order = await FindOrderAsync(orderId);
+        var order = await FindOrderAsync(orderId, ct);
         EnsureNew(order);
 
-        if (dto.Quantity <= 0)
-            throw new BusinessRuleException(
-                "Кількість повинна бути більшою за нуль.");
-
         var product = await _context.Products
-            .FirstOrDefaultAsync(p => p.Id == dto.ProductId);
+            .FirstOrDefaultAsync(p => p.Id == dto.ProductId, ct);
 
         if (product == null)
             throw new NotFoundException("Товар", dto.ProductId);
@@ -260,22 +202,34 @@ public class OrdersController : ControllerBase
             throw new ConflictException(
                 "Цей товар уже є в замовленні. Змініть його кількість.");
 
-        order.Items.Add(new OrderItem
+        // Ціна копіюється з товару: пізніша зміна ціни не змінює замовлення
+        var item = new OrderItem
         {
             ProductId = product.Id,
             Quantity = dto.Quantity,
             UnitPrice = product.Price
-        });
+        };
 
-        await _context.SaveChangesAsync();
+        order.Items.Add(item);
+        await _context.SaveChangesAsync(ct);
 
-        return Ok(BuildOrderDetails(
-            await LoadOrderDetails(orderId)));
+        // Окремого GET для позиції немає, тому Location вказує на замовлення
+        return CreatedAtAction(
+            nameof(GetById),
+            new { id = order.Id },
+            new OrderItemDto(
+                item.Id,
+                product.Id,
+                product.Name,
+                item.Quantity,
+                item.UnitPrice,
+                item.Quantity * item.UnitPrice));
     }
 
     // PUT: api/orders/5/items/2
     [HttpPut("{orderId:int}/items/{itemId:int}")]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
@@ -284,25 +238,19 @@ public class OrdersController : ControllerBase
     public async Task<IActionResult> UpdateItem(
         int orderId,
         int itemId,
-        [FromBody] UpdateOrderItemDto dto)
+        [FromBody] UpdateOrderItemDto dto,
+        CancellationToken ct)
     {
-        var order = await FindOrderAsync(orderId);
+        var order = await FindOrderAsync(orderId, ct);
         EnsureNew(order);
 
-        var item = order.Items.FirstOrDefault(i => i.Id == itemId);
-
-        if (item == null)
-            throw new NotFoundException("Позицію замовлення", itemId);
-
-        if (dto.Quantity <= 0)
-            throw new BusinessRuleException(
-                "Кількість повинна бути більшою за нуль.");
+        // Позиція шукається в межах цього замовлення: чужа позиція дає 404
+        var item = order.Items.FirstOrDefault(i => i.Id == itemId)
+            ?? throw new NotFoundException("Позицію замовлення", itemId);
 
         var product = await _context.Products
-            .FirstOrDefaultAsync(p => p.Id == item.ProductId);
-
-        if (product == null)
-            throw new NotFoundException("Товар", item.ProductId);
+            .FirstOrDefaultAsync(p => p.Id == item.ProductId, ct)
+            ?? throw new NotFoundException("Товар", item.ProductId);
 
         if (product.Stock < dto.Quantity)
             throw new BusinessRuleException(
@@ -310,7 +258,7 @@ public class OrdersController : ControllerBase
 
         item.Quantity = dto.Quantity;
 
-        await _context.SaveChangesAsync();
+        await _context.SaveChangesAsync(ct);
 
         return NoContent();
     }
@@ -323,69 +271,62 @@ public class OrdersController : ControllerBase
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     [ProducesResponseType(StatusCodes.Status409Conflict)]
     public async Task<IActionResult> DeleteItem(
-        int orderId,
-        int itemId)
+        int orderId, int itemId, CancellationToken ct)
     {
-        var order = await FindOrderAsync(orderId);
+        var order = await FindOrderAsync(orderId, ct);
         EnsureNew(order);
 
-        var item = order.Items.FirstOrDefault(i => i.Id == itemId);
-
-        if (item == null)
-            throw new NotFoundException("Позицію замовлення", itemId);
+        var item = order.Items.FirstOrDefault(i => i.Id == itemId)
+            ?? throw new NotFoundException("Позицію замовлення", itemId);
 
         _context.OrderItems.Remove(item);
-        await _context.SaveChangesAsync();
+        await _context.SaveChangesAsync(ct);
 
         return NoContent();
     }
 
     // POST: api/orders/5/confirm
-    [Authorize(Policy = "StaffOnly")]
+    [Authorize(Policy = Policies.StaffOnly)]
     [HttpPost("{id:int}/confirm")]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     [ProducesResponseType(StatusCodes.Status409Conflict)]
-    public async Task<IActionResult> Confirm(int id)
+    public async Task<IActionResult> Confirm(int id, CancellationToken ct)
     {
-        var order = await _context.Orders.FindAsync(id);
-
-        if (order == null)
-            throw new NotFoundException("Замовлення", id);
+        var order = await _context.Orders.FindAsync([id], ct)
+            ?? throw new NotFoundException("Замовлення", id);
 
         if (order.Status != OrderStatus.New)
             throw new ConflictException(
                 "Підтвердити можна лише нове замовлення.");
 
         order.Status = OrderStatus.Confirmed;
-        await _context.SaveChangesAsync();
+        await _context.SaveChangesAsync(ct);
 
         return NoContent();
     }
 
     // POST: api/orders/5/ship
-    [Authorize(Policy = "StaffOnly")]
+    [Authorize(Policy = Policies.StaffOnly)]
     [HttpPost("{id:int}/ship")]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     [ProducesResponseType(StatusCodes.Status409Conflict)]
-    public async Task<IActionResult> Ship(int id)
+    public async Task<IActionResult> Ship(int id, CancellationToken ct)
     {
-        var order = await _context.Orders.FindAsync(id);
-
-        if (order == null)
-            throw new NotFoundException("Замовлення", id);
+        var order = await _context.Orders.FindAsync([id], ct)
+            ?? throw new NotFoundException("Замовлення", id);
 
         if (order.Status != OrderStatus.Confirmed)
             throw new ConflictException(
                 "Відправити можна лише підтверджене замовлення.");
 
         order.Status = OrderStatus.Shipped;
-        await _context.SaveChangesAsync();
+        await _context.SaveChangesAsync(ct);
 
         return NoContent();
     }
@@ -397,9 +338,9 @@ public class OrdersController : ControllerBase
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     [ProducesResponseType(StatusCodes.Status409Conflict)]
-    public async Task<IActionResult> Cancel(int id)
+    public async Task<IActionResult> Cancel(int id, CancellationToken ct)
     {
-        var order = await FindOrderAsync(id);
+        var order = await FindOrderAsync(id, ct);
 
         if (order.Status != OrderStatus.New &&
             order.Status != OrderStatus.Confirmed)
@@ -409,17 +350,18 @@ public class OrdersController : ControllerBase
         }
 
         order.Status = OrderStatus.Cancelled;
-        await _context.SaveChangesAsync();
+        await _context.SaveChangesAsync(ct);
 
         return NoContent();
     }
 
     // Пошук замовлення з перевіркою власника
-    private async Task<Order> FindOrderAsync(int id)
+    private async Task<Order> FindOrderAsync(int id, CancellationToken ct)
     {
         var order = await _context.Orders
             .Include(o => o.Items)
-            .FirstOrDefaultAsync(o => o.Id == id);
+             .Include(o => o.Customer)
+            .FirstOrDefaultAsync(o => o.Id == id, ct);
 
         if (order == null)
             throw new NotFoundException("Замовлення", id);
@@ -451,13 +393,13 @@ public class OrdersController : ControllerBase
                 "Змінювати позиції можна лише в новому замовленні.");
     }
 
-    private async Task<Order> LoadOrderDetails(int id)
+    private async Task<Order> LoadOrderDetails(int id, CancellationToken ct)
     {
         var order = await _context.Orders
             .Include(o => o.Customer)
             .Include(o => o.Items)
                 .ThenInclude(i => i.Product)
-            .FirstOrDefaultAsync(o => o.Id == id);
+            .FirstOrDefaultAsync(o => o.Id == id, ct);
 
         if (order == null)
             throw new NotFoundException("Замовлення", id);

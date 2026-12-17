@@ -1,21 +1,20 @@
-
+using System.ComponentModel.DataAnnotations;
+using System.Linq.Expressions;
 using Shop.DAL.Entities;
 
 namespace Shop.Api.Dtos;
 
+// Для Customer поле ігнорується: профіль береться з токена.
+// Для Staff і Admin обов'язкове.
 public record CreateOrderDto(
-    int? CustomerId,
-    List<CreateOrderItemDto> Items);
+    [Range(1, int.MaxValue)] int? CustomerId);
 
-public record CreateOrderItemDto(
-    int ProductId,
-    int Quantity);
+public record AddOrderItemDto(
+    [Range(1, int.MaxValue)] int ProductId,
+    [Range(1, 100)] int Quantity);
 
 public record UpdateOrderItemDto(
-    int Quantity);
-
-public record UpdateOrderStatusDto(
-    OrderStatus Status);
+    [Range(1, 100)] int Quantity);
 
 public record OrderItemDto(
     int Id,
@@ -25,12 +24,14 @@ public record OrderItemDto(
     decimal UnitPrice,
     decimal Total);
 
-public record OrderListDto(
+public record OrderListItemDto(
     int Id,
     int CustomerId,
     string CustomerName,
     DateTime CreatedAt,
-    OrderStatus Status);
+    OrderStatus Status,
+    int ItemsCount,
+    decimal Total);
 
 public record OrderDetailsDto(
     int Id,
@@ -42,3 +43,29 @@ public record OrderDetailsDto(
     OrderStatus Status,
     List<OrderItemDto> Items,
     decimal Total);
+
+public class OrderQuery : PageQuery
+{
+    public OrderStatus? Status { get; set; }
+    public int? CustomerId { get; set; }
+
+    /// <summary>За замовчуванням спочатку нові.</summary>
+    public bool Desc { get; set; } = true;
+}
+
+/// <summary>
+/// Проєкція Order → OrderListItemDto. Це дерево виразу, а не звичайний метод,
+/// тому EF Core бачить, які поля потрібні, і сам будує JOIN та підрахунок.
+/// </summary>
+public static class OrderProjections
+{
+    public static readonly Expression<Func<Order, OrderListItemDto>> ListItem =
+        o => new OrderListItemDto(
+            o.Id,
+            o.CustomerId,
+            o.Customer.FullName,
+            o.CreatedAt,
+            o.Status,
+            o.Items.Count,
+            o.Items.Sum(i => i.Quantity * i.UnitPrice));
+}

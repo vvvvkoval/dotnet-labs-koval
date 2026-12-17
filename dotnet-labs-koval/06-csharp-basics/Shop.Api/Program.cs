@@ -1,47 +1,47 @@
-
-using Scalar.AspNetCore;
-using Microsoft.EntityFrameworkCore;
-using Microsoft.AspNetCore.Authentication.JwtBearer;
-using Microsoft.IdentityModel.Tokens;
 using System.Text;
-using Shop.DAL.Data;
-using Shop.Api.Errors;
-using Shop.DAL.Entities;
+using System.Text.Json.Serialization;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.IdentityModel.Tokens;
+using Scalar.AspNetCore;
 using Shop.Api.Auth;
+using Shop.Api.Errors;
+using Shop.DAL.Data;
+using Shop.DAL.Entities;
 
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddDbContext<AppDbContext>(options =>
-    options.UseSqlite(
-        builder.Configuration.GetConnectionString("Default")
-    )
-);
+    options.UseSqlite(builder.Configuration.GetConnectionString("Default")));
 
-builder.Services.AddControllers();
+builder.Services.AddControllers()
+    .AddJsonOptions(options =>
+        options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter()));
 builder.Services.AddProblemDetails();
 builder.Services.AddExceptionHandler<AppExceptionHandler>();
 
-// JWT Authentication
-var jwt = builder.Configuration
-    .GetSection(JwtOptions.SectionName)
-    .Get<JwtOptions>()!;
+// ---- JWT ----
+var jwtSection = builder.Configuration.GetSection(JwtOptions.SectionName);
+var jwt = jwtSection.Get<JwtOptions>() ?? new JwtOptions();
 
-if (string.IsNullOrWhiteSpace(jwt.Secret) ||
-    Encoding.UTF8.GetByteCount(jwt.Secret) < 32)
+if (Encoding.UTF8.GetByteCount(jwt.Secret) < 32)
 {
     throw new InvalidOperationException(
-        "Jwt:Secret не задано або він коротший за 32 байти.");
+        "Jwt:Secret не задано або він коротший за 32 байти. Перевірте User Secrets.");
 }
 
-builder.Services.Configure<JwtOptions>(
-    builder.Configuration.GetSection(JwtOptions.SectionName));
-
+builder.Services.Configure<JwtOptions>(jwtSection);
 builder.Services.AddSingleton<TokenService>();
+builder.Services.AddSingleton<IPasswordHasher<User>, PasswordHasher<User>>();
 
 builder.Services
     .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
     {
+        // Клейми лишаються з короткими назвами: sub, email, role
+        options.MapInboundClaims = false;
+
         options.TokenValidationParameters = new TokenValidationParameters
         {
             ValidateIssuer = true,
@@ -52,49 +52,33 @@ builder.Services
 
             ValidateLifetime = true,
             ValidateIssuerSigningKey = true,
-
             IssuerSigningKey = new SymmetricSecurityKey(
                 Encoding.UTF8.GetBytes(jwt.Secret)),
 
-            ClockSkew = TimeSpan.Zero
+            ClockSkew = TimeSpan.Zero,
+
+            NameClaimType = AppClaims.Email,
+            RoleClaimType = AppClaims.Role,
         };
     });
-builder.Services.AddAuthorization(options =>
-{
-    options.AddPolicy("AdminOnly", policy =>
-        policy.RequireRole("Admin"));
 
-    options.AddPolicy("StaffOnly", policy =>
-        policy.RequireRole("Admin", "Staff"));
-});
+builder.Services.AddAuthorizationBuilder()
+    .AddPolicy(Policies.AdminOnly, policy => policy.RequireRole(RoleNames.Admin))
+    .AddPolicy(Policies.StaffOnly, policy => policy.RequireRole(RoleNames.Admin, RoleNames.Staff));
 
-builder.Services.AddOpenApi();
+builder.Services.AddOpenApi(options =>
+    options.AddDocumentTransformer<BearerSecuritySchemeTransformer>());
 
 var app = builder.Build();
-// Початкове створення ролей
-using (var scope = app.Services.CreateScope())
-{
-    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-
-    string[] roles = { "Customer", "Staff", "Admin" };
-
-    foreach (var roleName in roles)
-    {
-        if (!db.Roles.Any(r => r.Name == roleName))
-        {
-            db.Roles.Add(new Role { Name = roleName });
-        }
-    }
-
-    db.SaveChanges();
-}
 
 app.UseExceptionHandler();
+app.UseStatusCodePages();   // ProblemDetails для 401 і 403 з порожнім тілом
 
 if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
-    app.MapScalarApiReference();
+    app.MapScalarApiReference(options =>
+        options.AddPreferredSecuritySchemes(["Bearer"]));
 }
 
 app.UseHttpsRedirection();

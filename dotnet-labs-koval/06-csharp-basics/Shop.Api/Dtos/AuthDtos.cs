@@ -1,34 +1,17 @@
-
 using System.ComponentModel.DataAnnotations;
 
 namespace Shop.Api.Dtos;
 
-public class RegisterDto
-{
-    [Required, EmailAddress]
-    public string Email { get; set; } = string.Empty;
+public record RegisterDto(
+    [EmailAddress, StringLength(100)] string Email,
+    [StringLength(100, MinimumLength = 8, ErrorMessage = "Пароль має містити щонайменше 8 символів")] string Password,
+    [StringLength(100, MinimumLength = 2)] string FullName,
+    [RegularExpression(@"^\+380\d{9}$", ErrorMessage = "Телефон у форматі +380XXXXXXXXX")] string Phone,
+    [StringLength(200, MinimumLength = 5)] string DeliveryAddress);
 
-    [Required, MinLength(8)]
-    public string Password { get; set; } = string.Empty;
-
-    [Required]
-    public string FullName { get; set; } = string.Empty;
-
-    [Required]
-    public string Phone { get; set; } = string.Empty;
-
-    [Required]
-    public string DeliveryAddress { get; set; } = string.Empty;
-}
-
-public class LoginDto
-{
-    [Required, EmailAddress]
-    public string Email { get; set; } = string.Empty;
-
-    [Required]
-    public string Password { get; set; } = string.Empty;
-}
+public record LoginDto(
+    [EmailAddress] string Email,
+    string Password);
 
 public record RefreshDto(string RefreshToken);
 
@@ -37,8 +20,10 @@ public record TokenResponseDto(
     string RefreshToken,
     DateTime ExpiresAt);
 
-public record UserProfileDto(
-    int Id,
+/// <summary>CustomerId і FullName — null для Staff і Admin: профілю клієнта в них немає.</summary>
+public record MeDto(
+    int UserId,
     string Email,
     string Role,
-    bool IsActive);
+    int? CustomerId,
+    string? FullName);
